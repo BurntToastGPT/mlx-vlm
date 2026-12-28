@@ -7036,6 +7036,89 @@ def _qwen_patch_model(
     return qwen.Model(config), vision_config
 
 
+@pytest.fixture
+def qwen35_mixed_media():
+    model, vision = _qwen_patch_model()
+    model.eval()
+    config = model.config
+    config.image_token_id = config.image_token_index = 60
+    config.video_token_id = config.video_token_index = 61
+    config.vision_start_token_id = 62
+    config.vision_end_token_id = 63
+    width = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+    inputs = dict(
+        pixel_values=mx.random.normal((4, width)),
+        image_grid_thw=mx.array([[1, 2, 2]]),
+        pixel_values_videos=mx.random.normal((8, width)),
+        video_grid_thw=mx.array([[2, 2, 2]]),
+    )
+    # Each temporal patch group has its own vision block in the prompt.
+    image = [62, 60, 60, 60, 60, 63]
+    frame = [62, 61, 61, 61, 61, 63]
+    video = frame + [5] + frame
+    return model, inputs, image, video
+
+
+@pytest.mark.parametrize("order", ["image_first", "video_first", "separate_rows"])
+def test_qwen3_5_mixed_media_uses_each_grid_and_token(qwen35_mixed_media, order):
+    model, inputs, image, video = qwen35_mixed_media
+    if order == "separate_rows":
+        ids = mx.array([[0] * (len(video) - len(image)) + image, video])
+    else:
+        first, second = (video, image) if order == "video_first" else (image, video)
+        ids = mx.array([[1] + first + [2] + second + [3]])
+    mask = ids != 0
+    features = model.get_input_embeddings(ids, mask=mask, **inputs)
+    expected = np.array(model.language_model.model.embed_tokens(ids))
+    image_features, _ = model.vision_tower(
+        inputs["pixel_values"], inputs["image_grid_thw"]
+    )
+    video_features, _ = model.vision_tower(
+        inputs["pixel_values_videos"], inputs["video_grid_thw"]
+    )
+    tokens = np.asarray(ids)
+    expected[tokens == 60] = image_features
+    expected[tokens == 61] = video_features
+    np.testing.assert_allclose(features.inputs_embeds, expected, atol=1e-6)
+    positions, deltas = model.language_model.get_rope_index(
+        ids, inputs["image_grid_thw"], inputs["video_grid_thw"], mask
+    )
+    np.testing.assert_array_equal(features.position_ids, positions)
+    np.testing.assert_array_equal(features.rope_deltas, deltas)
+
+
+def test_qwen3_5_mixed_media_cache_keeps_only_the_image(qwen35_mixed_media):
+    from mlx_vlm.vision_cache import VisionFeatureCache
+
+    model, inputs, image, video = qwen35_mixed_media
+    ids = mx.array([video + image])
+    cache = VisionFeatureCache()
+
+    def embed(**kwargs):
+        return model.get_input_embeddings(ids, **inputs, **kwargs).inputs_embeds
+
+    first = embed(vision_cache=cache, _image_key="photo")
+    assert cache.get("photo").shape[0] == 4
+    inputs["pixel_values_videos"] = mx.zeros_like(inputs["pixel_values_videos"])
+    second = embed(vision_cache=cache, _image_key="photo")
+    np.testing.assert_allclose(second, embed(), atol=1e-6)
+    assert not mx.allclose(first, second).item()
+    np.testing.assert_allclose(
+        second, embed(cached_image_features=cache.get("photo")), atol=1e-6
+    )
+    # A caller may also supply all projected rows in prompt order.
+    combined = mx.array(np.asarray(first)[np.isin(np.asarray(ids), [60, 61])])
+    np.testing.assert_allclose(first, embed(cached_image_features=combined), atol=1e-6)
+
+
+def test_qwen3_5_mixed_media_validates_each_modality(qwen35_mixed_media):
+    model, inputs, image, video = qwen35_mixed_media
+    # The total number of placeholders still matches the number of features.
+    image[1] = 61
+    with pytest.raises(ValueError, match="features and .*tokens do not match"):
+        model.get_input_embeddings(mx.array([image + video]), **inputs)
+
+
 def test_patch_embed_is_transposed_from_ncdhw_to_ndhwc():
     """Qwen3.5 stores the Conv3d patch embed as NCDHW; MLX expects NDHWC."""
     model, vision_config = _qwen_patch_model()
