@@ -24,6 +24,7 @@ SAMPLE_RATE = 16000
 FIRST_SAMPLES = 16480  # The first piece is 30 ms longer: the convolutions look ahead.
 FIRST_PADDING = 560  # Silence in front of it, so that one second is enough.
 SPEECH_TOKENS_PER_SECOND = 25
+SAME_CALL_SECONDS = 5  # So long after its answer, a call is not made again.
 
 # The texts that the model was trained with for conversations with tools.
 TOOLS_PROMPT = (
@@ -312,7 +313,8 @@ class DuplexSession:
         self.mel.reset()
         self.hearing_cache = None
         self.calls, self.events = 0, []  # Events: (call, result or None for a start).
-        self.running = set()
+        self.running = {}  # Call id: what was called.
+        self.seconds, self.answered = 0, {}  # What was called: second of its answer.
         self.wire = None  # The tokens of a tool call that is being written.
         self.silent_open = False
 
@@ -343,7 +345,7 @@ class DuplexSession:
         """The answer to a tool call: a text, or anything that JSON can hold."""
         if call_id not in self.running:
             raise ValueError(f"No tool call is waiting for a result: {call_id}")
-        self.running.remove(call_id)
+        self.answered[self.running.pop(call_id)] = self.seconds
         if not isinstance(result, str):
             result = json.dumps(result, ensure_ascii=False)
         self.events.append((call_id, result))
@@ -368,6 +370,7 @@ class DuplexSession:
         """The silent part of a second. A long call goes on in the next one."""
         ids, settings = self.ids, self.config
         hidden = self._feed(self._embed([*tokens, ids["silent"]]))
+        before = None  # The conversation before a call that began in this second.
         limit = settings.tool_tokens_listening
         if step.speaking:
             limit = settings.tool_tokens_speaking
@@ -379,6 +382,7 @@ class DuplexSession:
                 if (logits[ids["call"]] <= logits[ids[done]]).item():
                     return [ids[done], ids["silent_end"]]
                 token, self.wire = ids["call"], []
+                before = done, self._mark()
             else:
                 end = logits[ids["call_end"]]
                 logits[self.not_wire] = -mx.inf
@@ -386,18 +390,40 @@ class DuplexSession:
                     logits[ids["call_end"]] = end
                 token = mx.argmax(logits).item()
                 if token == ids["call_end"]:
-                    step.tool_calls.append(self._read_call(self.wire))
-                    self.wire = None
+                    call, self.wire = self._read_call(self.wire), None
+                    if self._made_again(call):
+                        # Once the model has written a call twice, it goes on and on.
+                        # Take the second one back, so that it never reads it.
+                        if before:
+                            done, mark = before
+                            self._back_to(mark)
+                            return [ids[done], ids["silent_end"]]
+                        call.error = "The same call was made just now."
+                    step.tool_calls.append(self._start_call(call))
                 else:
                     self.wire.append(token)
             hidden = self._feed(self._embed([token]))
         self.silent_open = self.wire is None
         return [ids["silent_full"], ids["silent_end"]]
 
+    def _mark(self):
+        """The place in the conversation, to come back to."""
+        states = [
+            layer.offset if isinstance(layer, KVCache) else list(layer.cache)
+            for layer in self.cache
+        ]
+        return self.position, states
+
+    def _back_to(self, mark):
+        self.position, states = mark
+        for layer, state in zip(self.cache, states):
+            if isinstance(layer, KVCache):
+                layer.trim(layer.offset - state)
+            else:
+                layer.cache = state
+
     def _read_call(self, wire):
-        self.calls += 1
-        call = ToolCall(f"fc_call_{self.calls:06d}")
-        self.events.append((call.id, None))
+        call = ToolCall("")
         try:
             parsed = parse_tool_call(self.tokenizer.decode(wire), self.config.tools)
             call.name, call.arguments = parsed["name"], parsed["arguments"]
@@ -407,10 +433,26 @@ class DuplexSession:
             missing = set(parameters.get("required") or []) - set(call.arguments)
             if missing:
                 raise ValueError(f"Missing: {', '.join(sorted(missing))}.")
-            self.running.add(call.id)
         except ValueError as error:
             call.error = str(error)
-            self.events.append((call.id, f"The call failed. {error}"))
+        return call
+
+    def _made_again(self, call):
+        """Whether the same call still runs or was answered a moment ago."""
+        same = json.dumps([call.name, call.arguments], sort_keys=True)
+        when = self.answered.get(same, -SAME_CALL_SECONDS)
+        return same in self.running.values() or self.seconds < when + SAME_CALL_SECONDS
+
+    def _start_call(self, call):
+        self.calls += 1
+        call.id = f"fc_call_{self.calls:06d}"
+        self.events.append((call.id, None))
+        same = json.dumps([call.name, call.arguments], sort_keys=True)
+        if call.error:
+            self.events.append((call.id, f"The call failed. {call.error}"))
+            self.answered[same] = self.seconds
+        else:
+            self.running[call.id] = same
         return call
 
     def _finish(self, tokens, step):
@@ -441,6 +483,7 @@ class DuplexSession:
         written, so that they can be heard without waiting for those.
         """
         ids = self.ids
+        self.seconds += 1
         self._feed(self._embed([ids["unit"], ids["user"]]))
         self._feed(self._hear(second))
         start = [ids["user_end"], *self._take_events(), ids["reply"]]

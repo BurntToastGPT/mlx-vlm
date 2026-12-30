@@ -2429,3 +2429,40 @@ def test_minicpmo5_5_live_tool_calls(monkeypatch):
     assert slots[6][0].count(ids["<|tool_started|>"]) == 1
     assert slots[6][0].count(ids["<tool_response>"]) == 1
     assert not session.running and not session.events
+
+
+def test_minicpmo5_5_live_same_call_is_taken_back(monkeypatch):
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    listen, call = {ids["<|listen|>"]: 60.0}, {ids["<tool_call>"]: 60.0}
+    nothing, enough = {ids["<|no_action|>"]: 60.0}, {ids["<|non_spoken_eos|>"]: 60.0}
+    paris = [{20 + part: 60.0} for part in range(5)] + [{ids["</tool_call>"]: 60.0}]
+    parameters = {"properties": {"city": {"type": "string"}}, "required": ["city"]}
+    weather = {"name": "weather", "parameters": parameters}
+    session, fed = _live_session(
+        [
+            *(listen, call, *paris, call, *paris),  # Twice in one second.
+            *(listen, call, *paris),  # Again while the first one runs.
+            *(listen, call, *paris),  # Again right after its answer.
+            *[token for _ in range(3) for token in (listen, nothing)],
+            *(listen, call, *paris, enough),  # Later it may ask again.
+        ],
+        monkeypatch,
+        tools=[{"type": "function", "function": weather}],
+    )
+    silence, made, places = np.zeros(16000, np.float32), [], []
+    for second in range(7):
+        if second == 2:
+            session.tool_result("fc_call_000001", "Sunny.")
+        start, before = session.position, len(fed)
+        made.append(len(session.step(silence).tool_calls))
+        places.append((session.position - start) - (len(fed) - before))
+        offsets = {c.offset for c in session.cache if hasattr(c, "offset")}
+        assert offsets <= {session.position}
+        done = "<|non_spoken_eos|>" if second in (0, 6) else "<|no_action|>"
+        end = [ids[done], ids["</ai_non_spoken_slot>"], ids["</unit>"]]
+        assert fed[-3:] == end
+    assert made == [1, 0, 0, 0, 0, 0, 1]
+    # Sound has ten places in a second. The six tokens of a call that was taken back
+    # have none any more.
+    assert places == [4, 4, 4, 10, 10, 10, 10]
+    assert list(session.running) == ["fc_call_000002"]

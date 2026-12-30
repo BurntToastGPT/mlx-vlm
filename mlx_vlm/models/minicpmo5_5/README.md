@@ -5,7 +5,7 @@ a 35B mixture of experts with 3B active (Qwen3.5-MoE family). Vision is that of 
 
 The processor is ported in-tree, so `--trust-remote-code` is not required.
 
-It works one turn at a time, or live: it listens while it speaks (see the end). Video and tool calls during live speech are not included.
+It works one turn at a time, or live: it listens while it speaks (see the end). Pictures and video in a live conversation are not included.
 
 ## Convert
 
@@ -49,7 +49,7 @@ for second in microphone:  # 16,000 samples each.
         print(step.text, step.speech_tokens)
 ```
 
-It can call tools while it talks. Give it function definitions in OpenAI format and hand each result back when it is ready; the conversation goes on in the meantime.
+It can call tools while it talks. Give it function definitions in OpenAI format and hand each result back when it is ready; the conversation goes on in the meantime. The same call is not made again while it runs, or in the five seconds after its answer.
 
 ```python
 session = DuplexSession(model, processor, voice, DuplexConfig(tools=tools))
