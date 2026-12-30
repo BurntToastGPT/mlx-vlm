@@ -60,6 +60,7 @@ class TTSSamplingParams:
     repetition_penalty: Optional[float] = 1.05
     temperature: float = 0.8
     repetition_context_size: int = 16
+    min_tokens_to_keep: int = 1
 
 
 @dataclass
@@ -167,7 +168,13 @@ class MiniCPMTTS(nn.Module):
         logits = logits / params.temperature
         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         if params.top_p is not None and 0 < params.top_p < 1.0:
-            logprobs = apply_top_p(logprobs, params.top_p)
+            nucleus = apply_top_p(logprobs, params.top_p)
+            if params.min_tokens_to_keep > 1:
+                floor = mx.sort(logprobs, axis=-1)[
+                    ..., -params.min_tokens_to_keep, None
+                ]
+                nucleus = mx.where(logprobs >= floor, logprobs, nucleus)
+            logprobs = nucleus
         if params.top_k is not None and params.top_k > 0:
             top_k = min(int(params.top_k), logprobs.shape[-1])
             if top_k < logprobs.shape[-1]:
@@ -182,6 +189,7 @@ class MiniCPMTTS(nn.Module):
         min_new_token: int = 50,
         max_new_token: int = 2048,
         sampling_params: Optional[TTSSamplingParams] = None,
+        cache: Optional[list] = None,
     ) -> MiniCPMTTSGenerationOutput:
         if inputs_embeds.shape[0] != 1:
             raise ValueError("MiniCPM-o TTS generation currently supports batch size 1")
@@ -207,7 +215,8 @@ class MiniCPMTTS(nn.Module):
         ):
             raise ValueError("tts_repetition_penalty must be positive")
 
-        cache = [KVCache() for _ in self.model.layers]
+        if cache is None:
+            cache = [KVCache() for _ in self.model.layers]
         generated: list[list[int]] = [[] for _ in range(self.num_vq)]
         new_tokens = []
         finished = False

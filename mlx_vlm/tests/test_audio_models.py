@@ -2131,3 +2131,185 @@ def test_minicpmo5_5_very_short_audio_gets_one_token(samples):
     _, lengths, counts = processor._audio_inputs([[np.zeros(samples)]])
     pooled = sum(((n - 1) // 2 + 1) // 5 for n in lengths[0])
     assert pooled == counts[0][0] == (301 if samples > 480_000 else 1)
+
+
+def test_minicpmo5_5_live_hearing_equals_the_whole_recording():
+    from mlx_vlm.models.cache import KVCache
+
+    _, model = _minicpmo5_5_model()
+    tower = model.audio_tower
+    mx.eval(tower.parameters())
+    mel = mx.random.normal((1, 8, 302))
+    whole = tower(mel, mx.array([302]))
+    cache = [KVCache() for _ in tower.layers]
+    pieces = [tower.stream(mel[:, :, :102], cache, 0, 1)]
+    for start in (100, 200):
+        pieces.append(tower.stream(mel[:, :, start - 2 : start + 102], cache, 1, 1))
+    assert mx.allclose(mx.concatenate(pieces, axis=1), whole[:, :150], atol=1e-5).item()
+
+
+def test_minicpmo5_5_live_mel_frames_follow_the_recording():
+    from transformers import WhisperFeatureExtractor
+
+    from mlx_vlm.models.minicpmo5_5.duplex import FIRST_PADDING, StreamingMel
+
+    extractor = WhisperFeatureExtractor(feature_size=80)
+    sound = np.random.default_rng(0).normal(0, 0.1, 32 * 16000).astype(np.float32)
+    stream = StreamingMel(extractor)
+    pieces = [stream(second) for second in sound.reshape(32, 16000)]
+    assert pieces[0].shape == (80, 102)
+    assert {piece.shape for piece in pieces[1:]} == {(80, 104)}
+    # Neighbouring pieces overlap by the frames that the convolutions need. The first
+    # five seconds have no peak to measure from; the window slides at 30 seconds.
+    for k in (8, 20, 31):
+        assert np.allclose(pieces[k - 1][:, -4:-2], pieces[k][:, :2], atol=1e-2)
+    padded = np.concatenate([np.zeros(FIRST_PADDING, np.float32), sound])[: 20 * 16000]
+    whole = extractor(padded, sampling_rate=16000, padding=False, return_tensors="np")
+    whole = whole.input_features[0]
+    assert np.allclose(pieces[10], whole[:, 998:1102], atol=1e-2)
+    with pytest.raises(ValueError, match="16000 samples"):
+        stream(sound[:8000])
+
+
+class _LiveTokenizer:
+    unk_token_id = None
+    names = [
+        "<unit>",
+        "</unit>",
+        "<user_audio_slot>",
+        "</user_audio_slot>",
+        "<ai_spoken_slot>",
+        "</ai_spoken_slot>",
+        "<user_video_slot>",
+        "</user_video_slot>",
+        "<|listen|>",
+        "<|speak|>",
+        "<|chunk_eos|>",
+        "<|chunk_tts_eos|>",
+        "<|turn_eos|>",
+        "<|tts_pad|>",
+        "<|tts_bos|>",
+        "<|tts_eos|>",
+        "<|interrupt|>",
+    ]
+
+    def convert_tokens_to_ids(self, token):
+        return 40 + self.names.index(token) if token in self.names else None
+
+    def encode(self, text, add_special_tokens=False):
+        return [1, 2, 3]
+
+    def decode(self, tokens, skip_special_tokens=True):
+        return " ".join(str(token) for token in tokens if token < 40)
+
+
+def _live_session(script, monkeypatch, **settings):
+    """A live session whose language model answers from a script."""
+    from transformers import WhisperFeatureExtractor
+
+    from mlx_vlm.models.minicpmo5_5 import duplex
+
+    _, model = _minicpmo5_5_model()
+    mx.eval(model.parameters())
+    model.tts.config.text_eos_token_id = model.tts.audio_bos_token_id = 0
+    processor = types.SimpleNamespace(
+        tokenizer=_LiveTokenizer(),
+        feature_extractor=WhisperFeatureExtractor(feature_size=8),
+    )
+    script, fed = iter(script), []
+
+    def logits(self, hidden):
+        values = mx.full((64,), -50.0)
+        for token, value in next(script).items():
+            values[token] = value
+        return values
+
+    embed = duplex.DuplexSession._embed
+
+    def record(self, tokens):
+        fed.extend(tokens)
+        return embed(self, tokens)
+
+    monkeypatch.setattr(duplex.DuplexSession, "_logits", logits)
+    monkeypatch.setattr(duplex.DuplexSession, "_embed", record)
+    session = duplex.DuplexSession(
+        model, processor, config=duplex.DuplexConfig(temperature=0, **settings)
+    )
+    fed.clear()
+    return session, fed
+
+
+def test_minicpmo5_5_live_second_follows_the_slot_protocol(monkeypatch):
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    listen, speak = ids["<|listen|>"], ids["<|speak|>"]
+    end, turn_end = ids["<|chunk_eos|>"], ids["<|turn_eos|>"]
+    session, fed = _live_session(
+        [
+            {listen: 1.0, speak: 0.0},  # 0.27: below the threshold.
+            {listen: 0.5, speak: 0.0},  # 0.38: above it.
+            *({7: 60.0}, {8: 60.0}, {end: 60.0}),
+            {listen: 60.0, speak: 0.0},  # Within a turn it goes on speaking.
+            # Slot marks and decisions are never drawn inside a reply.
+            {9: 60.0, listen: 90.0, ids["</ai_spoken_slot>"]: 90.0},
+            *({turn_end: 60.0}, {end: 60.0}),
+            {listen: 60.0, speak: 0.0},
+        ],
+        monkeypatch,
+    )
+    start, silence = session.position, np.zeros(16000, np.float32)
+    before = [ids[n] for n in ("<unit>", "<user_audio_slot>")]
+    before += [ids[n] for n in ("</user_audio_slot>", "<ai_spoken_slot>")]
+    after = [ids["</ai_spoken_slot>"], ids["</unit>"]]
+
+    steps = []
+    for expected in (
+        [listen],
+        [speak, 7, 8, end],
+        [speak, 9, turn_end, end],
+        [listen],
+    ):
+        steps.append(session.step(silence))
+        assert fed == before + expected + after
+        fed.clear()
+    assert [step.speaking for step in steps] == [False, True, True, False]
+    assert [step.turn_start for step in steps] == [False, True, False, False]
+    assert [step.turn_end for step in steps] == [False, False, True, False]
+    assert [step.text for step in steps] == ["", "7 8", "9", ""]
+    assert not steps[0].speech_tokens and len(steps[1].speech_tokens) <= 25
+    # Every token and ten sounds per second have their own place.
+    assert session.position - start == 4 * (4 + 10 + 2) + 1 + 4 + 4 + 1
+    assert session.speech_cache is None
+
+
+def test_minicpmo5_5_live_interrupt_ends_the_turn(monkeypatch):
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    listen, speak = ids["<|listen|>"], ids["<|speak|>"]
+    session, fed = _live_session(
+        [
+            {speak: 60.0},
+            *[{7: 60.0}] * 18,  # No end of its own: the second is full.
+            *[{speak: 60.0}] * 2,  # The model would go on.
+            {listen: 60.0},
+            *({speak: 60.0}, {7: 60.0}, {ids["<|chunk_eos|>"]: 60.0}),
+        ],
+        monkeypatch,
+        repetition_penalty=1.0,
+    )
+    silence = np.zeros(16000, np.float32)
+    first = session.step(silence)
+    assert first.text == " ".join(["7"] * 18) and session.in_turn
+    session.interrupt()
+    fed.clear()
+    second = session.step(silence)
+    assert (second.speaking, second.turn_end, second.speech_tokens) == (False, True, [])
+    # The model reads that its turn is over, otherwise it goes on with it.
+    end = [speak, ids["<|turn_eos|>"], ids["<|chunk_eos|>"]]
+    assert fed[-5:-2] == end
+    assert not session.in_turn and session.speech_cache is None
+
+    # Quiet until it wants to listen by itself, then as before.
+    assert not session.step(silence).speaking
+    session.interrupt()  # Nobody is speaking: nothing to end.
+    assert not session.cut
+    assert not session.step(silence).speaking
+    assert session.step(silence).text == "7"

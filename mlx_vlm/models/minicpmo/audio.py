@@ -36,6 +36,7 @@ class AudioAttention(nn.Module):
         self,
         hidden_states: mx.array,
         attention_mask: Optional[mx.array] = None,
+        cache=None,
     ) -> mx.array:
         batch_size, seq_len, _ = hidden_states.shape
 
@@ -52,6 +53,9 @@ class AudioAttention(nn.Module):
         value_states = value_states.reshape(
             batch_size, seq_len, self.num_heads, self.head_dim
         ).transpose(0, 2, 1, 3)
+
+        if cache is not None:
+            key_states, value_states = cache.update_and_fetch(key_states, value_states)
 
         mask = None
         if attention_mask is not None:
@@ -95,10 +99,11 @@ class AudioEncoderLayer(nn.Module):
         self,
         hidden_states: mx.array,
         attention_mask: Optional[mx.array] = None,
+        cache=None,
     ) -> mx.array:
         residual = hidden_states
         hidden_states = self.self_attn_layer_norm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, attention_mask)
+        hidden_states = self.self_attn(hidden_states, attention_mask, cache)
         hidden_states = residual + hidden_states
 
         residual = hidden_states
@@ -191,6 +196,24 @@ class AudioModel(nn.Module):
             hidden_states = layer(hidden_states, attention_mask)
         hidden_states = self.layer_norm(hidden_states)
         return hidden_states
+
+    def stream(self, input_features, cache, trim_start=0, trim_end=0):
+        """Encode the next piece of a live recording.
+
+        The piece carries extra mel frames for the two convolutions; their output
+        frames are cut again (trim_start, trim_end). Every new frame sees the whole
+        piece and all pieces in the cache.
+        """
+        hidden_states = input_features.transpose(0, 2, 1)
+        hidden_states = nn.gelu(self.conv1(hidden_states))
+        hidden_states = nn.gelu(self.conv2(hidden_states))
+        hidden_states = hidden_states[:, trim_start : hidden_states.shape[1] - trim_end]
+        offset = cache[0].offset
+        positions = mx.arange(offset, offset + hidden_states.shape[1])
+        hidden_states = hidden_states + self.embed_positions(positions)
+        for layer, layer_cache in zip(self.layers, cache):
+            hidden_states = layer(hidden_states, cache=layer_cache)
+        return self.layer_norm(hidden_states)
 
     def sanitize(self, weights):
         sanitized_weights = {}

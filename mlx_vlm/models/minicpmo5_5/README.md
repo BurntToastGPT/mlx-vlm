@@ -5,7 +5,7 @@ a 35B mixture of experts with 3B active (Qwen3.5-MoE family). Vision is that of 
 
 The processor is ported in-tree, so `--trust-remote-code` is not required.
 
-This port works one turn at a time. The live two-way mode of the original (listening while it speaks, tool calls during speech) is not included.
+It works one turn at a time, or live: it listens while it speaks (see the end). Video and tool calls during live speech are not included.
 
 ## Convert
 
@@ -34,3 +34,19 @@ prompt = apply_chat_template(processor, model.config, "In one sentence: why do c
 result = generate_audio(model, processor, prompt, ref_audio_path="voice.wav", output_audio_path="answer.wav", max_tokens=200)
 print(result.text)
 ```
+
+## Live conversation
+
+`DuplexSession` takes one second of sound at a time and decides by itself when to speak and when to stop.
+
+```python
+from mlx_vlm.models.minicpmo5_5.duplex import DuplexSession
+
+session = DuplexSession(model, processor, voice=voice)  # A recording: 16 kHz, mono, float32.
+for second in microphone:  # 16,000 samples each.
+    step = session.step(second)
+    if step.speaking:
+        print(step.text, step.speech_tokens)
+```
+
+It returns text and speech tokens. Turning the tokens into sound while it speaks needs a streaming vocoder, which is not part of mlx-vlm.
