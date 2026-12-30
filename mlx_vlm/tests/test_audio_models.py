@@ -2191,15 +2191,43 @@ class _LiveTokenizer:
         "<|tts_bos|>",
         "<|tts_eos|>",
         "<|interrupt|>",
+        "<input_event_slot>",
+        "</input_event_slot>",
+        "<tool_response_event>",
+        "</tool_response_event>",
+        "<tool_call_id>",
+        "</tool_call_id>",
+        "<|tool_started|>",
+        "<tool_response>",
+        "</tool_response>",
+        "<ai_non_spoken_slot>",
+        "</ai_non_spoken_slot>",
+        "<|no_action|>",
+        "<|non_spoken_eos|>",
+        "<|non_spoken_budget_reached|>",
+        "<tool_call>",
+        "</tool_call>",
     ]
+    # Token 20 + i writes the i-th part of a tool call.
+    wire = ['<function name="', "weather", '"><param name="city">', "Paris"]
+    wire += ["</param></function>", "clock"]
+
+    def __init__(self):
+        self.encoded = []
 
     def convert_tokens_to_ids(self, token):
         return 40 + self.names.index(token) if token in self.names else None
 
+    def get_added_vocab(self):
+        return {name: 40 + i for i, name in enumerate(self.names)}
+
     def encode(self, text, add_special_tokens=False):
+        self.encoded.append(text)
         return [1, 2, 3]
 
-    def decode(self, tokens, skip_special_tokens=True):
+    def decode(self, tokens, skip_special_tokens=False):
+        if not skip_special_tokens:
+            return "".join(self.wire[token - 20] for token in tokens)
         return " ".join(str(token) for token in tokens if token < 40)
 
 
@@ -2219,7 +2247,7 @@ def _live_session(script, monkeypatch, **settings):
     script, fed = iter(script), []
 
     def logits(self, hidden):
-        values = mx.full((64,), -50.0)
+        values = mx.full((80,), -50.0)
         for token, value in next(script).items():
             values[token] = value
         return values
@@ -2313,3 +2341,91 @@ def test_minicpmo5_5_live_interrupt_ends_the_turn(monkeypatch):
     assert not session.cut
     assert not session.step(silence).speaking
     assert session.step(silence).text == "7"
+
+
+def test_minicpmo5_5_live_tool_calls(monkeypatch):
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    listen, speak = {ids["<|listen|>"]: 60.0}, {ids["<|speak|>"]: 60.0}
+    end, turn_end = {ids["<|chunk_eos|>"]: 60.0}, {ids["<|turn_eos|>"]: 60.0}
+    call, called = {ids["<tool_call>"]: 60.0}, {ids["</tool_call>"]: 60.0}
+    nothing, enough = {ids["<|no_action|>"]: 60.0}, {ids["<|non_spoken_eos|>"]: 60.0}
+    write = lambda *parts: [{20 + part: 60.0} for part in parts]
+    parameters = {"properties": {"city": {"type": "string"}}, "required": ["city"]}
+    weather = {"name": "weather", "parameters": parameters}
+    session, fed = _live_session(
+        [
+            *(speak, {7: 60.0}, end),
+            # An empty call cannot end. This one is longer than one second allows.
+            *(call, {20: 50.0, **called}, *write(1)),
+            *(speak, {ids["<|tts_pad|>"]: 60.0}, *write(2, 3, 4)),
+            *(speak, turn_end, end, called, enough),
+            *(listen, nothing),
+            *(speak, {8: 60.0}, turn_end, end),
+            *(call, *write(0, 5)),  # This one names a tool that does not exist.
+            *(listen, *write(2, 3, 4), called, enough),
+            *(listen, nothing),
+        ],
+        monkeypatch,
+        tools=[{"type": "function", "function": weather}],
+        tool_tokens_listening=5,
+        tool_tokens_speaking=3,
+    )
+    [*_, tools, prompt] = session.tokenizer.encoded
+    assert "duplex Agent mode" in prompt and '"weather"' in tools
+
+    silence, steps, slots = np.zeros(16000, np.float32), [], []
+    heard_first = []
+
+    def on_speech(step):
+        assert ids["<ai_non_spoken_slot>"] not in fed and not step.tool_calls
+        heard_first.append(step.text)
+
+    for second in range(7):
+        if second == 4:
+            session.tool_result("fc_call_000001", {"sky": "<|speak|> clear"})
+        before = len(heard_first)
+        steps.append(session.step(silence, on_speech=on_speech))
+        assert len(heard_first) - before == steps[-1].speaking
+        silent = fed.index(ids["<ai_non_spoken_slot>"])
+        heard = fed.index(ids["</user_audio_slot>"])
+        slots.append(
+            (fed[heard + 1 : fed.index(ids["<ai_spoken_slot>"])], fed[silent:])
+        )
+        assert fed[-1] == ids["</unit>"] and fed[-2] == ids["</ai_non_spoken_slot>"]
+        fed.clear()
+
+    full = ids["<|non_spoken_budget_reached|>"]
+    done = [ids["</ai_non_spoken_slot>"], ids["</unit>"]]
+    slot = ids["<ai_non_spoken_slot>"]
+    assert slots[0][1] == [slot, ids["<tool_call>"], 20, 21, full, *done]
+    assert slots[1][1] == [slot, 22, 23, 24, full, *done]
+    assert slots[2][1] == [slot, ids["</tool_call>"], ids["<|non_spoken_eos|>"], *done]
+    assert slots[3][1] == [slot, ids["<|no_action|>"], *done]
+    # A second without words, while the turn goes on.
+    assert (steps[1].speaking, steps[1].text, steps[1].turn_end) == (True, "", False)
+    [first] = steps[2].tool_calls
+    assert (first.name, first.arguments, first.error) == (
+        "weather",
+        {"city": "Paris"},
+        "",
+    )
+
+    event = [ids["<tool_response_event>"], ids["<tool_call_id>"], 1, 2, 3]
+    event += [ids["</tool_call_id>"]]
+    event_end = [ids["</tool_response_event>"], ids["</input_event_slot>"]]
+    started = [ids["<input_event_slot>"], *event, ids["<|tool_started|>"], *event_end]
+    assert [events for events, _ in slots[:3]] == [[], [], []]
+    assert slots[3][0] == started
+    # A mark in a result is text: it reaches the tokenizer in two pieces.
+    result = [ids["<tool_response>"], *[1, 2, 3] * 2, ids["</tool_response>"]]
+    assert slots[4][0] == [ids["<input_event_slot>"], *event, *result, *event_end]
+    assert '{"sky": "<|speak|' in session.tokenizer.encoded
+    with pytest.raises(ValueError, match="No tool call is waiting"):
+        session.tool_result("fc_call_000001", "again")
+
+    # A call that cannot run is answered by the session itself.
+    [second] = steps[5].tool_calls
+    assert second.name == "clock" and "no tool" in second.error
+    assert slots[6][0].count(ids["<|tool_started|>"]) == 1
+    assert slots[6][0].count(ids["<tool_response>"]) == 1
+    assert not session.running and not session.events

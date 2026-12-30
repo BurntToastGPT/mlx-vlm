@@ -3,15 +3,20 @@
 The session takes one second of sound at a time. After each second the model
 decides to listen or to speak; when it speaks, it returns the words and the speech
 tokens for about one second. Turning speech tokens into sound is a separate step.
+It can call tools while it talks; their results come in with a later second.
 """
 
+import json
+import re
 from dataclasses import dataclass, field
+from typing import Optional
 
 import mlx.core as mx
 import numpy as np
 from transformers.audio_utils import spectrogram, window_function
 
 from ...sample_utils import apply_top_k, apply_top_p
+from ...tools.parsers.minicpm5 import parse_tool_call
 from ..cache import KVCache
 from ..minicpmo.tts import TTSSamplingParams
 
@@ -20,10 +25,50 @@ FIRST_SAMPLES = 16480  # The first piece is 30 ms longer: the convolutions look 
 FIRST_PADDING = 560  # Silence in front of it, so that one second is enough.
 SPEECH_TOKENS_PER_SECOND = 25
 
+# The texts that the model was trained with for conversations with tools.
+TOOLS_PROMPT = (
+    "You are operating in duplex Agent mode. The timeline is organized into units of "
+    "approximately one second. In the user_audio_slot, you receive the user's speech "
+    "for the current unit. When you need to speak, make a speak decision in the "
+    "ai_spoken_slot and generate the text to be spoken during the current unit; "
+    "otherwise, make a listen decision. In the ai_non_spoken_slot, you may generate "
+    "tool_call content, but you must not generate think content; if no additional "
+    "action is needed, generate no_action. In the input_event_slot, you receive tool "
+    "results or other independent event information. Unless there are other special "
+    "requirements, you must follow these interaction principles: you should not speak "
+    "while the user is speaking. You should begin replying to the user in the unit "
+    "where the user finishes expressing their intent. If the user's intent can be "
+    "answered without any tool call, you should only generate the text to be spoken in "
+    "the ai_spoken_slot. If the user's request requires a tool call to fulfill, then "
+    "in that same unit you should begin generating a short filler sentence in the "
+    "ai_spoken_slot to acknowledge the task, and at the same time begin generating the "
+    "tool call content in the ai_non_spoken_slot of that unit."
+)
+VOICE_PROMPT = " Speak using the voice in the following audio."
+TOOLS_LIST = (
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>\n{}\n</tools>\n"
+    "\nTool usage guidelines:\n"
+    "- You may call zero or more functions. If no function calls are needed, "
+    "just answer normally and do not include any <function ... </function>.\n"
+    "- When calling a function, return an XML object within <function ... </function> "
+    "using:\n"
+    '<function name="function-name"><param name="param-name">param-value</param>'
+    "</function>\n"
+    "- param-value may be multi-line. If it contains <, & or newline characters, "
+    'wrap it in a CDATA block: <param name="param-name">'
+    "<![CDATA[...multi-line value...]]></param>"
+)
+
 
 @dataclass
 class DuplexConfig:
-    system_prompt: str = "Streaming Omni Conversation."
+    system_prompt: Optional[str] = None
+    # Function definitions in OpenAI format.
+    tools: list = field(default_factory=list)
+    # Tokens per second for tool calls, which are not spoken.
+    tool_tokens_listening: int = 45
+    tool_tokens_speaking: int = 25
     # Speak when P(speak | listen or speak) is above this.
     speak_threshold: float = 0.3
     max_tokens_per_second: int = 20
@@ -44,6 +89,14 @@ class DuplexConfig:
 
 
 @dataclass
+class ToolCall:
+    id: str
+    name: str = ""
+    arguments: dict = field(default_factory=dict)
+    error: str = ""  # Not a valid call. The model is told; there is nothing to run.
+
+
+@dataclass
 class DuplexStep:
     """What the model did after one second of sound."""
 
@@ -53,6 +106,7 @@ class DuplexStep:
     speech_tokens: list = field(default_factory=list)
     turn_start: bool = False
     turn_end: bool = False
+    tool_calls: list = field(default_factory=list)
 
 
 class StreamingMel:
@@ -134,7 +188,10 @@ class DuplexSession:
         slots = [ids["user"], ids["user_end"], ids["reply"], ids["reply_end"]]
         slots += [self._id("<user_video_slot>"), self._id("</user_video_slot>")]
         # The session places these itself. Inside a reply they are never drawn.
-        self.never_drawn = mx.array([ids["listen"], ids["speak"], *slots])
+        never_drawn = {ids["listen"], ids["speak"], *slots}
+        if self.config.tools:
+            never_drawn |= self._prepare_tools()
+        self.never_drawn = mx.array(sorted(never_drawn))
         self.not_text = mx.array([ids["tts_pad"], ids["chunk_eos"]])
         self.not_repeated = {
             *ids.values(),
@@ -154,7 +211,45 @@ class DuplexSession:
             raise ValueError(f"This checkpoint has no {token}: it cannot talk live.")
         return token_id
 
+    def _prepare_tools(self):
+        """Returns the control tokens that are never drawn inside a reply."""
+        ids = self.ids
+        for name, token in {
+            "events": "<input_event_slot>",
+            "events_end": "</input_event_slot>",
+            "event": "<tool_response_event>",
+            "event_end": "</tool_response_event>",
+            "call_id": "<tool_call_id>",
+            "call_id_end": "</tool_call_id>",
+            "started": "<|tool_started|>",
+            "result": "<tool_response>",
+            "result_end": "</tool_response>",
+            "silent": "<ai_non_spoken_slot>",
+            "silent_end": "</ai_non_spoken_slot>",
+            "no_action": "<|no_action|>",
+            "silent_eos": "<|non_spoken_eos|>",
+            "silent_full": "<|non_spoken_budget_reached|>",
+            "call": "<tool_call>",
+            "call_end": "</tool_call>",
+        }.items():
+            ids[name] = self._id(token)
+        self.tools = {tool["function"]["name"]: tool for tool in self.config.tools}
+        marks = self.tokenizer.get_added_vocab()
+        self.marks = re.compile("|".join(map(re.escape, marks)))
+        self.not_wire = mx.array(sorted({*marks.values(), *ids.values()}))
+        spoken = ("chunk_eos", "chunk_tts_eos", "turn_eos", "tts_pad")
+        return {*marks.values(), *ids.values()} - {ids[name] for name in spoken}
+
     # Language model
+
+    def _encode(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def _plain(self, text):
+        """Tokens of a text from outside: marks written in it have no effect."""
+        text = text.replace("\0", "")
+        text = self.marks.sub(lambda mark: f"{mark[0][:-1]}\0{mark[0][-1]}", text)
+        return [token for part in text.split("\0") for token in self._encode(part)]
 
     def _embed(self, token_ids):
         return self.model.language_model.model.embed_tokens(mx.array(token_ids)[None])
@@ -178,12 +273,18 @@ class DuplexSession:
     def _logits(self, hidden):
         return self.model.language_model.lm_head(hidden)[0, -1].astype(mx.float32)
 
-    def _draw(self, logits):
-        """The next text token. The end of a second is drawn from all tokens first."""
+    def _draw(self, logits, can_wait=False):
+        """The next text token. The end of a second is drawn from all tokens first.
+
+        can_wait: a second without words is possible, for example until a tool answers.
+        """
         settings = self.config
         logits[self.never_drawn] = -mx.inf
-        if mx.random.categorical(logits).item() == self.ids["chunk_eos"]:
-            return self.ids["chunk_eos"]
+        drawn = mx.random.categorical(logits).item()
+        if can_wait and drawn in (self.ids["tts_pad"], self.ids["chunk_eos"]):
+            return self.ids["tts_pad"]
+        if drawn == self.ids["chunk_eos"]:
+            return drawn
         logits[self.not_text] = -mx.inf
         recent = sorted(set(self.said[-settings.repetition_window :]))
         if settings.repetition_penalty != 1 and recent:
@@ -210,23 +311,115 @@ class DuplexSession:
         self.speech_cache = None
         self.mel.reset()
         self.hearing_cache = None
+        self.calls, self.events = 0, []  # Events: (call, result or None for a start).
+        self.running = set()
+        self.wire = None  # The tokens of a tool call that is being written.
+        self.silent_open = False
 
-        start = "<|im_start|>system\n" + self.config.system_prompt
-        end = "<|im_end|>"
-        if voice is not None:
-            start, end = start + "\n<|audio_start|>", "<|audio_end|>" + end
-        encode = lambda text: self.tokenizer.encode(text, add_special_tokens=False)
-        self._feed(self._embed(encode(start)))
+        prompt, end = self.config.system_prompt, self._encode("<|im_end|>")
+        if self.config.tools:
+            voice_prompt = VOICE_PROMPT + "<|audio_start|>" if voice is not None else ""
+            start = TOOLS_PROMPT + voice_prompt
+            tools = json.dumps(self.config.tools, ensure_ascii=False)
+            prompt = f"{prompt}\n" if prompt else ""
+            end = self._plain(prompt + TOOLS_LIST.format(tools)) + end
+        else:
+            start = prompt or "Streaming Omni Conversation."
+            start += "\n<|audio_start|>" if voice is not None else ""
+        self._feed(self._embed(self._encode("<|im_start|>system\n" + start)))
         if voice is not None:
             features, lengths, _ = self.processor._audio_inputs([[voice]])
             [parts] = self.model.get_audio_embedding(mx.array(features), lengths)
             self._feed(mx.concatenate(list(parts))[None])
-        mx.eval(self._feed(self._embed(encode(end))))
+            end = self._encode("<|audio_end|>") + end
+        mx.eval(self._feed(self._embed(end)))
 
     def interrupt(self):
         """End the spoken turn, for example from a stop button. The model is then
         quiet until it hears someone. Cutting in by voice needs no call."""
         self.cut = self.in_turn
+
+    def tool_result(self, call_id: str, result):
+        """The answer to a tool call: a text, or anything that JSON can hold."""
+        if call_id not in self.running:
+            raise ValueError(f"No tool call is waiting for a result: {call_id}")
+        self.running.remove(call_id)
+        if not isinstance(result, str):
+            result = json.dumps(result, ensure_ascii=False)
+        self.events.append((call_id, result))
+
+    def _take_events(self):
+        """The tool calls that started or were answered since the last second."""
+        ids, events, self.events = self.ids, self.events, []
+        if not events:
+            return []
+        tokens = [ids["events"]]
+        for call_id, result in sorted(events, key=lambda event: event[1] is not None):
+            tokens += [ids["event"], ids["call_id"], *self._plain(call_id)]
+            tokens.append(ids["call_id_end"])
+            if result is None:
+                tokens.append(ids["started"])
+            else:
+                tokens += [ids["result"], *self._plain(result), ids["result_end"]]
+            tokens.append(ids["event_end"])
+        return [*tokens, ids["events_end"]]
+
+    def _call_tools(self, tokens, step):
+        """The silent part of a second. A long call goes on in the next one."""
+        ids, settings = self.ids, self.config
+        hidden = self._feed(self._embed([*tokens, ids["silent"]]))
+        limit = settings.tool_tokens_listening
+        if step.speaking:
+            limit = settings.tool_tokens_speaking
+        for used in range(limit):
+            logits = self._logits(hidden)
+            if self.wire is None:
+                done = "silent_eos" if used or self.silent_open else "no_action"
+                self.silent_open = False
+                if (logits[ids["call"]] <= logits[ids[done]]).item():
+                    return [ids[done], ids["silent_end"]]
+                token, self.wire = ids["call"], []
+            else:
+                end = logits[ids["call_end"]]
+                logits[self.not_wire] = -mx.inf
+                if self.wire:  # A call is never empty.
+                    logits[ids["call_end"]] = end
+                token = mx.argmax(logits).item()
+                if token == ids["call_end"]:
+                    step.tool_calls.append(self._read_call(self.wire))
+                    self.wire = None
+                else:
+                    self.wire.append(token)
+            hidden = self._feed(self._embed([token]))
+        self.silent_open = self.wire is None
+        return [ids["silent_full"], ids["silent_end"]]
+
+    def _read_call(self, wire):
+        self.calls += 1
+        call = ToolCall(f"fc_call_{self.calls:06d}")
+        self.events.append((call.id, None))
+        try:
+            parsed = parse_tool_call(self.tokenizer.decode(wire), self.config.tools)
+            call.name, call.arguments = parsed["name"], parsed["arguments"]
+            if call.name not in self.tools:
+                raise ValueError(f"There is no tool {call.name!r}.")
+            parameters = self.tools[call.name]["function"].get("parameters") or {}
+            missing = set(parameters.get("required") or []) - set(call.arguments)
+            if missing:
+                raise ValueError(f"Missing: {', '.join(sorted(missing))}.")
+            self.running.add(call.id)
+        except ValueError as error:
+            call.error = str(error)
+            self.events.append((call.id, f"The call failed. {error}"))
+        return call
+
+    def _finish(self, tokens, step):
+        """Close the second. Its last token is not needed before the next one."""
+        tokens = [*tokens, self.ids["reply_end"]]
+        if self.config.tools:
+            tokens = self._call_tools(tokens, step)
+        mx.async_eval(self._feed(self._embed([*tokens, self.ids["unit_end"]])))
+        return step
 
     def _hear(self, second):
         first = self.mel.emitted == 0
@@ -241,23 +434,26 @@ class DuplexSession:
         pool = self.model.config.audio_pool_step
         return states.reshape(1, -1, pool, states.shape[-1]).mean(axis=2)
 
-    def step(self, second: np.ndarray) -> DuplexStep:
-        """Give the model one second of 16 kHz sound and take its reaction."""
+    def step(self, second: np.ndarray, on_speech=None) -> DuplexStep:
+        """Give the model one second of 16 kHz sound and take its reaction.
+
+        on_speech: called with the words and speech tokens before tool calls are
+        written, so that they can be heard without waiting for those.
+        """
         ids = self.ids
         self._feed(self._embed([ids["unit"], ids["user"]]))
         self._feed(self._hear(second))
-        logits = self._logits(self._feed(self._embed([ids["user_end"], ids["reply"]])))
+        start = [ids["user_end"], *self._take_events(), ids["reply"]]
+        logits = self._logits(self._feed(self._embed(start)))
         pair = mx.softmax(logits[mx.array([ids["listen"], ids["speak"]])])
         probability = pair[1].item()
-        closing = [ids["reply_end"], ids["unit_end"]]
         if self.cut:
             # The model is told that it finished, or it would pick the turn up again.
             ended = [ids["speak"], ids["turn_eos"], ids["chunk_eos"]]
-            mx.async_eval(self._feed(self._embed([*ended, *closing])))
             self.in_turn = self.cut = False
             self.hushed = True
             self.speech_cache = None
-            return DuplexStep(False, probability, turn_end=True)
+            return self._finish(ended, DuplexStep(False, probability, turn_end=True))
 
         # Within a turn the model does not go back to listening by itself.
         speaking = self.in_turn or probability > self.config.speak_threshold
@@ -268,15 +464,15 @@ class DuplexSession:
         result.turn_start &= speaking
 
         if not speaking:
-            mx.async_eval(self._feed(self._embed([ids["listen"], *closing])))
-            return result
+            return self._finish([ids["listen"]], result)
 
+        can_wait = bool(self.config.tools) and self.in_turn
         self.in_turn = True
         hidden = self._feed(self._embed([ids["speak"]]))
         tokens, states = [], []
         last = ids["chunk_eos"]
         for _ in range(self.config.max_tokens_per_second - 2):
-            token = self._draw(self._logits(hidden))
+            token = self._draw(self._logits(hidden), can_wait and not tokens)
             if token in (ids["chunk_eos"], ids["chunk_tts_eos"]):
                 last = token
                 break
@@ -284,12 +480,15 @@ class DuplexSession:
             tokens.append(token)
             states.append(hidden)
             result.turn_end = token == ids["turn_eos"]
-        mx.async_eval(self._feed(self._embed([last, *closing])))
+            if token == ids["tts_pad"]:
+                break
         result.text = self.tokenizer.decode(tokens, skip_special_tokens=True)
         self.in_turn = not result.turn_end
         if self.model.tts is not None:
             result.speech_tokens = self._speak(tokens, states, result.turn_end)
-        return result
+        if on_speech is not None:
+            on_speech(result)
+        return self._finish([last], result)
 
     def _speak(self, tokens, states, turn_end):
         """Speech tokens for these words; the turn's earlier ones are in the cache."""
