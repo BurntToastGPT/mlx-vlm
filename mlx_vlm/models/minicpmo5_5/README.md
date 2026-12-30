@@ -5,7 +5,7 @@ a 35B mixture of experts with 3B active (Qwen3.5-MoE family). Vision is that of 
 
 The processor is ported in-tree, so `--trust-remote-code` is not required.
 
-It works one turn at a time, or live: it listens while it speaks (see the end). Pictures and video in a live conversation are not included.
+It works one turn at a time, or live: it listens while it speaks (see the end). A live conversation can have a camera.
 
 ## Convert
 
@@ -48,6 +48,15 @@ for second in microphone:  # 16,000 samples each.
     if step.speaking:
         print(step.text, step.speech_tokens)
 ```
+
+A picture can come with each second, for example the newest frame of a camera. `max_slices` adds close-ups, for small print; each one takes time.
+
+```python
+step = session.step(second, picture=picture)  # A PIL image or an array.
+step = session.step(second, picture=screenshot, max_slices=4)
+```
+
+The camera can go on and off during the conversation. After the last picture, send a black one: otherwise the model goes on talking about what it saw.
 
 It can call tools while it talks. Give it function definitions in OpenAI format and hand each result back when it is ready; the conversation goes on in the meantime. The same call is not made again while it runs, or in the five seconds after its answer.
 

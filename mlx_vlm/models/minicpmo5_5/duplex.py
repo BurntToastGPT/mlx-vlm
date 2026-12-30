@@ -1,11 +1,13 @@
 """Live conversation with MiniCPM-o 5.5: it listens while it speaks.
 
-The session takes one second of sound at a time. After each second the model
-decides to listen or to speak; when it speaks, it returns the words and the speech
-tokens for about one second. Turning speech tokens into sound is a separate step.
+The session takes one second of sound at a time, and with it a picture if there is a
+camera. After each second the model decides to listen or to speak; when it speaks, it
+returns the words and the speech tokens for about one second. Turning speech tokens
+into sound is a separate step.
 It can call tools while it talks; their results come in with a later second.
 """
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field
@@ -19,6 +21,7 @@ from ...sample_utils import apply_top_k, apply_top_p
 from ...tools.parsers.minicpm5 import parse_tool_call
 from ..cache import KVCache
 from ..minicpmo.tts import TTSSamplingParams
+from ..minicpmv4_7.rope import CanvasRoPE
 
 SAMPLE_RATE = 16000
 FIRST_SAMPLES = 16480  # The first piece is 30 ms longer: the convolutions look ahead.
@@ -44,6 +47,10 @@ TOOLS_PROMPT = (
     "in that same unit you should begin generating a short filler sentence in the "
     "ai_spoken_slot to acknowledge the task, and at the same time begin generating the "
     "tool call content in the ai_non_spoken_slot of that unit."
+)
+VIDEO_PROMPT = (
+    "In the user_video_slot, you receive one frame of the user's video for the current "
+    "unit. "
 )
 VOICE_PROMPT = " Speak using the voice in the following audio."
 TOOLS_LIST = (
@@ -87,6 +94,9 @@ class DuplexConfig:
             min_tokens_to_keep=3,
         )
     )
+    # With tools: tell the model that a picture comes with every second. Leave it out if
+    # the camera may be off; then the model says that it sees nothing until one comes.
+    video: bool = False
 
 
 @dataclass
@@ -187,11 +197,14 @@ class DuplexSession:
         }
         self.ids = ids
         slots = [ids["user"], ids["user_end"], ids["reply"], ids["reply_end"]]
-        slots += [self._id("<user_video_slot>"), self._id("</user_video_slot>")]
+        ids["video"] = self._id("<user_video_slot>")
+        ids["video_end"] = self._id("</user_video_slot>")
+        slots += [ids["video"], ids["video_end"]]
         # The session places these itself. Inside a reply they are never drawn.
         never_drawn = {ids["listen"], ids["speak"], *slots}
         if self.config.tools:
             never_drawn |= self._prepare_tools()
+        self.image_processor = copy.copy(processor.image_processor)
         self.never_drawn = mx.array(sorted(never_drawn))
         self.not_text = mx.array([ids["tts_pad"], ids["chunk_eos"]])
         self.not_repeated = {
@@ -255,20 +268,30 @@ class DuplexSession:
     def _embed(self, token_ids):
         return self.model.language_model.model.embed_tokens(mx.array(token_ids)[None])
 
-    def _feed(self, embeds):
-        """Append to the conversation; returns the last hidden state."""
-        length = embeds.shape[1]
-        # Sound and text only: the three rotary axes run together.
-        positions = mx.arange(self.position, self.position + length)
+    def _feed(self, *parts):
+        """Append to the conversation; returns the last hidden state.
+
+        Each part is its embeddings, or those and where they lie, counted from here:
+        for a picture. In sound and text the three rotary axes run together.
+        """
+        embeds, places = [], []
+        for part in parts:
+            part, where = part if isinstance(part, tuple) else (part, None)
+            if where is None:
+                where = np.broadcast_to(np.arange(part.shape[1]), (3, part.shape[1]))
+            embeds.append(part)
+            places.append(where + self.position)
+            self.position = int(places[-1].max()) + 1
+        # All in one pass: in a long conversation every pass takes its time.
+        embeds = mx.concatenate(embeds, axis=1)
         out = self.model.language_model(
-            mx.zeros((1, length), mx.int32),
+            mx.zeros((1, embeds.shape[1]), mx.int32),
             inputs_embeds=embeds,
-            position_ids=mx.broadcast_to(positions, (3, 1, length)),
+            position_ids=mx.array(np.concatenate(places, axis=1))[:, None],
             cache=self.cache,
             return_hidden=True,
             skip_logits=True,
         )
-        self.position += length
         return out.hidden_states[-1][:, -1:]
 
     def _logits(self, hidden):
@@ -321,7 +344,12 @@ class DuplexSession:
         prompt, end = self.config.system_prompt, self._encode("<|im_end|>")
         if self.config.tools:
             voice_prompt = VOICE_PROMPT + "<|audio_start|>" if voice is not None else ""
-            start = TOOLS_PROMPT + voice_prompt
+            start = TOOLS_PROMPT
+            if self.config.video:
+                start = start.replace(
+                    "In the user_audio", VIDEO_PROMPT + "In the user_audio", 1
+                )
+            start += voice_prompt
             tools = json.dumps(self.config.tools, ensure_ascii=False)
             prompt = f"{prompt}\n" if prompt else ""
             end = self._plain(prompt + TOOLS_LIST.format(tools)) + end
@@ -463,6 +491,26 @@ class DuplexSession:
         mx.async_eval(self._feed(self._embed([*tokens, self.ids["unit_end"]])))
         return step
 
+    def _see(self, picture, max_slices):
+        """One picture in its own slot. All of its parts share one place in time."""
+        self.image_processor.max_slice_nums = max_slices
+        pictures = self.image_processor([[picture]])
+        sizes, [grid] = pictures["tgt_sizes"][0], pictures["grids"][0]
+        factor = 16 if self.model.config.downsample_mode == "16x" else 4
+        tokens = self.processor._build_placeholder_ids_for_image(
+            sizes, grid, 0, factor, include_image_id=False
+        )
+        tokens = np.array([self.ids["video"], *tokens, self.ids["video_end"]])
+        seen = tokens == self.model.config.image_token_id
+        [parts] = self.model.get_vision_embedding(pictures["pixel_values"], [sizes])
+        embeds = self._embed(tokens)
+        parts = parts.reshape(-1, parts.shape[-1]).astype(embeds.dtype)
+        embeds[0, mx.array(np.flatnonzero(seen))] = parts
+        places, _ = CanvasRoPE(self.model.config).get_rope_index(
+            tokens[None], mm_token_type_ids=seen[None].astype(int), target_sizes=sizes
+        )
+        return embeds, places[:, 0]
+
     def _hear(self, second):
         first = self.mel.emitted == 0
         mel = mx.array(self.mel(second))[None]
@@ -476,18 +524,25 @@ class DuplexSession:
         pool = self.model.config.audio_pool_step
         return states.reshape(1, -1, pool, states.shape[-1]).mean(axis=2)
 
-    def step(self, second: np.ndarray, on_speech=None) -> DuplexStep:
+    def step(
+        self, second: np.ndarray, on_speech=None, picture=None, max_slices=1
+    ) -> DuplexStep:
         """Give the model one second of 16 kHz sound and take its reaction.
 
         on_speech: called with the words and speech tokens before tool calls are
         written, so that they can be heard without waiting for those.
+        picture: what the camera sees in this second, a PIL image or an array.
+        max_slices: above 1, the model also gets up to so many close-ups of it, for
+        small print.
         """
         ids = self.ids
         self.seconds += 1
-        self._feed(self._embed([ids["unit"], ids["user"]]))
-        self._feed(self._hear(second))
+        parts = [self._embed([ids["unit"]])]
+        if picture is not None:
+            parts.append(self._see(picture, max_slices))
+        parts += [self._embed([ids["user"]]), self._hear(second)]
         start = [ids["user_end"], *self._take_events(), ids["reply"]]
-        logits = self._logits(self._feed(self._embed(start)))
+        logits = self._logits(self._feed(*parts, self._embed(start)))
         pair = mx.softmax(logits[mx.array([ids["listen"], ids["speak"]])])
         probability = pair[1].item()
         if self.cut:

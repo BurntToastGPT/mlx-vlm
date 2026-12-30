@@ -2207,6 +2207,11 @@ class _LiveTokenizer:
         "<|non_spoken_budget_reached|>",
         "<tool_call>",
         "</tool_call>",
+        "<image>",
+        "</image>",
+        "<slice>",
+        "</slice>",
+        "<|image_pad|>",
     ]
     # Token 20 + i writes the i-th part of a tool call.
     wire = ['<function name="', "weather", '"><param name="city">', "Paris"]
@@ -2223,7 +2228,7 @@ class _LiveTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         self.encoded.append(text)
-        return [1, 2, 3]
+        return [4] if text == "\n" else [1, 2, 3]
 
     def decode(self, tokens, skip_special_tokens=False):
         if not skip_special_tokens:
@@ -2243,6 +2248,7 @@ def _live_session(script, monkeypatch, **settings):
     processor = types.SimpleNamespace(
         tokenizer=_LiveTokenizer(),
         feature_extractor=WhisperFeatureExtractor(feature_size=8),
+        image_processor=None,
     )
     script, fed = iter(script), []
 
@@ -2429,6 +2435,60 @@ def test_minicpmo5_5_live_tool_calls(monkeypatch):
     assert slots[6][0].count(ids["<|tool_started|>"]) == 1
     assert slots[6][0].count(ids["<tool_response>"]) == 1
     assert not session.running and not session.events
+
+
+def test_minicpmo5_5_live_picture_lies_on_one_canvas(monkeypatch):
+    from mlx_vlm.models.minicpmo5_5.processing_minicpmo5_5 import MiniCPMO5_5Processor
+    from mlx_vlm.models.minicpmv4_6.processing_minicpmv4_6 import MiniCPMVImageProcessor
+
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    session, fed = _live_session([{ids["<|listen|>"]: 60.0}] * 3, monkeypatch)
+    processor = MiniCPMO5_5Processor.__new__(MiniCPMO5_5Processor)
+    processor.tokenizer, processor.image_token = session.tokenizer, "<|image_pad|>"
+    # The small model has patches of 2: a picture of 16 by 16 gives 2 by 2 tokens.
+    processor.image_processor = session.image_processor = MiniCPMVImageProcessor(
+        scale_resolution=16, patch_size=2, slice_mode=True
+    )
+    session.processor = processor
+    config = session.model.config
+    config.image_token_id, config.newline_id = ids["<|image_pad|>"], 4
+    config.image_start_id, config.image_end_id = ids["<image>"], ids["</image>"]
+    config.slice_start_id, config.slice_end_id = ids["<slice>"], ids["</slice>"]
+
+    places, see = [], session._see
+
+    def record(*args):
+        embeds, where = see(*args)
+        places.append(where.tolist())
+        return embeds, where
+
+    session._see = record
+    silence, picture = np.zeros(16000, np.float32), np.zeros((32, 32, 3), np.uint8)
+    start = session.position
+    session.step(silence)
+    without = session.position - start
+    pad, slice_end = ids["<|image_pad|>"], ids["</slice>"]
+    whole = [ids["<image>"], *[pad] * 4, ids["</image>"]]
+    row = [ids["<slice>"], *[pad] * 4, slice_end] * 2
+    for max_slices, tokens, used in ((1, whole, 5), (4, [*whole, *row, 4, *row], 7)):
+        fed.clear()
+        start = session.position
+        session.step(silence, picture=picture, max_slices=max_slices)
+        slot = [ids["<user_video_slot>"], *tokens, ids["</user_video_slot>"]]
+        assert fed[: len(slot) + 2] == [ids["<unit>"], *slot, ids["<user_audio_slot>"]]
+        assert session.position - start == without + used
+    # Time, height and width, as the original counts them.
+    assert places[0] == [
+        [0, 1, 1, 1, 1, 1, 1, 4],
+        [0, 0, 1, 1, 2, 2, 3, 4],
+        [0, 0, 1, 2, 1, 2, 3, 4],
+    ]
+    time, height, width = places[1]
+    assert time == [0, *[1] * (len(time) - 2), 6]
+    top, bottom, end = [1, 1, 1, 2, 2, 2], [3, 3, 3, 4, 4, 4], [5, 6]
+    assert height == [0, 0, 1, 1, 4, 4, 5, *top, *top, 2, *bottom, *bottom, 6]
+    left, right = [1, 1, 2, 1, 2, 2], [3, 3, 4, 3, 4, 4]
+    assert width == [0, 0, 1, 4, 1, 4, 5, *left, *right, 5, *left, *right, 6]
 
 
 def test_minicpmo5_5_live_same_call_is_taken_back(monkeypatch):
