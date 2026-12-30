@@ -310,8 +310,9 @@ class DuplexSession:
         """The next text token. The end of a second is drawn from all tokens first.
 
         can_wait: a second without words is possible, for example until a tool answers.
-        new_word: the second before ended with a whole word. With pictures the model
-        sometimes leaves out the space here, and then copies that until the end.
+        new_word: the second before ended with a whole word. With tools and pictures
+        the model sometimes leaves out the space here and then goes on doing so, in
+        OpenBMB's own engine too when that has the same opening text.
         """
         settings = self.config
         logits[self.never_drawn] = -mx.inf
