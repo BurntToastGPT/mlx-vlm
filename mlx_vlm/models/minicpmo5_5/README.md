@@ -56,6 +56,8 @@ step = session.step(second, picture=picture)  # A PIL image or an array.
 step = session.step(second, picture=screenshot, max_slices=4)
 ```
 
+Every pass reads all that is kept, so the oldest pictures go when they are more than `DuplexConfig.picture_tokens` (8000; a picture has about 66 tokens and as many again for each close-up). Words and sound stay.
+
 The camera can go on and off during the conversation. After the last picture, send a black one: otherwise the model goes on talking about what it saw.
 
 It can call tools while it talks. Give it function definitions in OpenAI format and hand each result back when it is ready; the conversation goes on in the meantime. The same call is not made again while it runs, or in the five seconds after its answer.

@@ -2491,6 +2491,31 @@ def test_minicpmo5_5_live_picture_lies_on_one_canvas(monkeypatch):
     assert width == [0, 0, 1, 4, 1, 4, 5, *left, *right, 5, *left, *right, 6]
 
 
+def test_minicpmo5_5_live_oldest_pictures_go(monkeypatch):
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    silence, picture = np.zeros(16000, np.float32), np.zeros((4, 4, 3), np.uint8)
+    sessions = []
+    for limit in (0, 25):
+        script = [{ids["<|listen|>"]: 60.0}] * 4
+        mx.random.seed(0)  # The same small model both times.
+        session, _ = _live_session(script, monkeypatch, picture_tokens=limit)
+        embeds = session._embed([5] * 10)
+        session._see = lambda *_, embeds=embeds: (embeds, None)
+        for _ in range(4):
+            session.step(silence, picture=picture)
+        sessions.append(session)
+    every, some = sessions
+    assert [end - start for start, end in every.pictures] == [10] * 4
+    assert every.position == some.position
+    # The third picture was too much: before the fourth, the first two went.
+    first, second, *rest = every.pictures
+    assert some.pictures == [(start - 20, end - 20) for start, end in rest]
+    pieces = (0, first[0]), (first[1], second[0]), (second[1], None)
+    for full, cut in zip(every.cache[-1].state, some.cache[-1].state):
+        kept = mx.concatenate([full[..., a:b, :] for a, b in pieces], axis=2)
+        assert mx.allclose(kept, cut).item()
+
+
 def test_minicpmo5_5_live_same_call_is_taken_back(monkeypatch):
     ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
     listen, call = {ids["<|listen|>"]: 60.0}, {ids["<tool_call>"]: 60.0}

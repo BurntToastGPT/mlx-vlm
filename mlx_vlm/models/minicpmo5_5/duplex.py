@@ -97,6 +97,9 @@ class DuplexConfig:
     # With tools: tell the model that a picture comes with every second. Leave it out if
     # the camera may be off; then the model says that it sees nothing until one comes.
     video: bool = False
+    # With more tokens of pictures than this, the oldest quarter goes. A picture has
+    # about 66 and as many again for each close-up. 0: all stay.
+    picture_tokens: int = 8000
 
 
 @dataclass
@@ -330,6 +333,7 @@ class DuplexSession:
     def reset(self, voice=None):
         self.cache = self.model.language_model.make_cache()
         self.position = 0
+        self.pictures = []  # Where they lie in the cache, start and end.
         self.said = []
         self.in_turn = self.cut = self.hushed = False
         self.speech_cache = None
@@ -433,6 +437,32 @@ class DuplexSession:
             hidden = self._feed(self._embed([token]))
         self.silent_open = self.wire is None
         return [ids["silent_full"], ids["silent_end"]]
+
+    def _forget_pictures(self):
+        """Take the oldest pictures out: every pass reads all that is kept.
+
+        The places of everything else stay as they are, and the linear layers keep what
+        they made of the pictures.
+        """
+        limit = self.config.picture_tokens
+        size = sum(end - start for start, end in self.pictures)
+        if not limit or size <= limit:
+            return
+        gone = []
+        while size > limit * 3 // 4:  # Several at once, because this takes a moment.
+            gone.append(self.pictures.pop(0))
+            size -= gone[-1][1] - gone[-1][0]
+        starts = [0, *(end for _, end in gone)]
+        for layer in self.cache:
+            if isinstance(layer, KVCache):
+                kept = list(zip(starts, [*(start for start, _ in gone), layer.offset]))
+                layer.state = [
+                    mx.concatenate([part[..., a:b, :] for a, b in kept], axis=2)
+                    for part in layer.state
+                ]
+                mx.eval(layer.state)
+        shift = sum(end - start for start, end in gone)
+        self.pictures = [(start - shift, end - shift) for start, end in self.pictures]
 
     def _mark(self):
         """The place in the conversation, to come back to."""
@@ -539,10 +569,16 @@ class DuplexSession:
         self.seconds += 1
         parts = [self._embed([ids["unit"]])]
         if picture is not None:
+            self._forget_pictures()
             parts.append(self._see(picture, max_slices))
+            full = next(layer for layer in self.cache if isinstance(layer, KVCache))
+            seen = full.offset + 1  # After the start of the second.
+            seen = seen, seen + parts[-1][0].shape[1]
         parts += [self._embed([ids["user"]]), self._hear(second)]
         start = [ids["user_end"], *self._take_events(), ids["reply"]]
         logits = self._logits(self._feed(*parts, self._embed(start)))
+        if picture is not None:
+            self.pictures.append(seen)
         pair = mx.softmax(logits[mx.array([ids["listen"], ids["speak"]])])
         probability = pair[1].item()
         if self.cut:
