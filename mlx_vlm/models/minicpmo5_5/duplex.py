@@ -10,6 +10,7 @@ It can call tools while it talks; their results come in with a later second.
 import copy
 import json
 import re
+import string
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -210,6 +211,11 @@ class DuplexSession:
         self.image_processor = copy.copy(processor.image_processor)
         self.never_drawn = mx.array(sorted(never_drawn))
         self.not_text = mx.array([ids["tts_pad"], ids["chunk_eos"]])
+        letters = tuple(string.ascii_letters)
+        vocab = self.tokenizer.get_vocab().items()
+        self.no_space = mx.array(
+            [id for token, id in vocab if token.startswith(letters)]
+        )
         self.not_repeated = {
             *ids.values(),
             *slots,
@@ -300,10 +306,12 @@ class DuplexSession:
     def _logits(self, hidden):
         return self.model.language_model.lm_head(hidden)[0, -1].astype(mx.float32)
 
-    def _draw(self, logits, can_wait=False):
+    def _draw(self, logits, can_wait=False, new_word=False):
         """The next text token. The end of a second is drawn from all tokens first.
 
         can_wait: a second without words is possible, for example until a tool answers.
+        new_word: the second before ended with a whole word. With pictures the model
+        sometimes leaves out the space here, and then copies that until the end.
         """
         settings = self.config
         logits[self.never_drawn] = -mx.inf
@@ -313,6 +321,8 @@ class DuplexSession:
         if drawn == self.ids["chunk_eos"]:
             return drawn
         logits[self.not_text] = -mx.inf
+        if new_word:
+            logits[self.no_space] = -mx.inf
         recent = sorted(set(self.said[-settings.repetition_window :]))
         if settings.repetition_penalty != 1 and recent:
             recent = mx.array(recent)
@@ -335,7 +345,7 @@ class DuplexSession:
         self.position = 0
         self.pictures = []  # Where they lie in the cache, start and end.
         self.said = []
-        self.in_turn = self.cut = self.hushed = False
+        self.in_turn = self.cut = self.hushed = self.whole_word = False
         self.speech_cache = None
         self.mel.reset()
         self.hearing_cache = None
@@ -601,12 +611,17 @@ class DuplexSession:
             return self._finish([ids["listen"]], result)
 
         can_wait = bool(self.config.tools) and self.in_turn
+        self.whole_word &= self.in_turn
+        new_word = self.whole_word
         self.in_turn = True
         hidden = self._feed(self._embed([ids["speak"]]))
         tokens, states = [], []
         last = ids["chunk_eos"]
         for _ in range(self.config.max_tokens_per_second - 2):
-            token = self._draw(self._logits(hidden), can_wait and not tokens)
+            first = not tokens
+            token = self._draw(
+                self._logits(hidden), can_wait and first, new_word and first
+            )
             if token in (ids["chunk_eos"], ids["chunk_tts_eos"]):
                 last = token
                 break
@@ -617,6 +632,8 @@ class DuplexSession:
             if token == ids["tts_pad"]:
                 break
         result.text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+        if result.text:
+            self.whole_word = result.text[-1] in string.ascii_letters + ",.!?;:"
         self.in_turn = not result.turn_end
         if self.model.tts is not None:
             result.speech_tokens = self._speak(tokens, states, result.turn_end)

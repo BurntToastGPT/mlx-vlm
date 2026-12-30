@@ -2226,6 +2226,9 @@ class _LiveTokenizer:
     def get_added_vocab(self):
         return {name: 40 + i for i, name in enumerate(self.names)}
 
+    def get_vocab(self):
+        return {"word": 30, "\u0120word": 31, **self.get_added_vocab()}
+
     def encode(self, text, add_special_tokens=False):
         self.encoded.append(text)
         return [4] if text == "\n" else [1, 2, 3]
@@ -2313,6 +2316,31 @@ def test_minicpmo5_5_live_second_follows_the_slot_protocol(monkeypatch):
     # Every token and ten sounds per second have their own place.
     assert session.position - start == 4 * (4 + 10 + 2) + 1 + 4 + 4 + 1
     assert session.speech_cache is None
+
+
+def test_minicpmo5_5_live_words_keep_their_space_between_seconds(monkeypatch):
+    ids = {name: 40 + i for i, name in enumerate(_LiveTokenizer.names)}
+    speak, end = {ids["<|speak|>"]: 60.0}, {ids["<|chunk_eos|>"]: 60.0}
+    glued = {30: 60.0, 31: 50.0}
+    turn_end = {ids["<|turn_eos|>"]: 60.0}
+    script = [speak, glued, glued, end] * 3 + [speak, turn_end, end, speak, end]
+    session, fed = _live_session(script + [speak, glued, end], monkeypatch)
+    drawn = []
+    for text in ("a word", "forty-", "five"):
+        monkeypatch.setattr(session.tokenizer, "decode", lambda *_, **__: text)
+        fed.clear()
+        session.step(np.zeros(16000, np.float32))
+        drawn.append([token for token in fed if token in (30, 31)])
+    # Not at the start of an answer, inside a second, or after a hyphen.
+    assert drawn == [[30, 30], [31, 30], [30, 30]]
+    # The end of an answer does not count for the next one, which starts without words.
+    drawn.clear()
+    for text in ("end.", "", "word"):
+        monkeypatch.setattr(session.tokenizer, "decode", lambda *_, **__: text)
+        fed.clear()
+        session.step(np.zeros(16000, np.float32))
+        drawn.append([token for token in fed if token in (30, 31)])
+    assert drawn == [[], [], [30]]
 
 
 def test_minicpmo5_5_live_interrupt_ends_the_turn(monkeypatch):
